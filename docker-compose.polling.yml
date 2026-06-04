@@ -1,0 +1,9 @@
+# Локальная отладка в Docker с polling (не для production).
+# Запуск: docker compose -f docker-compose.yml -f docker-compose.polling.yml up --build
+services:
+  app:
+    env_file:
+      - .env
+    environment:
+      LOCAL_DEV: "true"
+    command: ["python", "bot.py"]

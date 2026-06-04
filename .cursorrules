@@ -1,0 +1,1051 @@
+# ============================================================
+# .cursorrules — ReputatorMP_bot
+# ============================================================
+
+## СТЕК ПРОЕКТА (строго соблюдать)
+
+### Backend
+- Python 3.11+
+- Aiogram 3.x (НЕ python-telegram-bot, НЕ telebot)
+- SQLAlchemy 2.0 async (asyncpg драйвер)
+- PostgreSQL (asyncpg)
+- redis[asyncio] >= 5.0.0 (НЕ aioredis — архивирован в 2023)
+  - FSM хранилище: from aiogram.fsm.storage.redis import RedisStorage
+  - Прямые вызовы: from redis.asyncio import Redis
+
+### AI / Yandex Cloud
+### AI / LLM
+- Прямая работа с Google AI Studio (Gemini) через official SDK `google-generativeai`
+- Модели параметризованы через .env — НЕ хардкодить:
+  - GOOGLE_TEXT_MODEL (тексты/JSON/HTML)
+  - GOOGLE_IMAGE_MODEL (генерация изображений: Nano Banana 2 = `gemini-3.1-flash-image-preview`)
+- Сервис: services/llm_service.py (бывший yandex_gpt.py)
+- Все методы сохраняют сигнатуры:
+  analyze_product(image_url, user_text, platform) → dict
+  generate_html(product_json, product_url, platform) → str
+- Валидация JSON: retry до 3 раз при невалидном ответе
+- Retryable: 429, 500-504, NetworkError
+- Fatal: 400, 401, 403 → уведомить OWNER_ID немедленно
+- Таймаут: GOOGLE_TIMEOUT из settings (аналог YANDEXGPT_TIMEOUT)
+- Логировать каждый вызов: модель, токены, время
+
+### Запрещено
+- yandex-cloud-ml-sdk (удалена из проекта)
+- Yandex Object Storage (S3-совместимый) через aiobotocore
+- Автоудаление файлов из Object Storage: lifecycle rule на бакете (temp/ → 24ч)
+  - Настраивается ОДИН РАЗ в консоли YC или Terraform, НЕ в коде
+  - App-level удаление — дополнительная мера, не основная
+
+### Генерация изображений (Google AI Studio)
+- Nano Banana 2 = `gemini-3.1-flash-image-preview`
+- Генерируем 3 изображения по очереди (строго последовательно), формат PNG
+- Белый студийный фон можно делать промптом в Gemini (или Pillow #FFFFFF при необходимости)
+
+### Визуал
+- Playwright (chromium) — рендер HTML → PNG (НЕ Pillow для инфографики)
+- YandexGPT 5 — генерация HTML карточки с нуля под каждый товар
+- Pillow — ТОЛЬКО для студийного фото: наложение PNG товара на белый холст #FFFFFF
+  - ОБЯЗАТЕЛЬНО использовать альфа-маску: canvas.paste(product, pos, mask=product.split()[3])
+  - Без маски: белые края товара сольются с фоном — артефакты гарантированы
+- HTML шаблоны сохраняются если пользователь доволен результатом
+
+### Платежи
+- ЮKassa (карты + СБП) через yookassa SDK
+- Telegram Stars как дополнительный метод
+- Telegram Payments API (встроенные платежи)
+
+### Миграции БД
+- Alembic — ЕДИНСТВЕННЫЙ способ изменения схемы в продакшне
+- create_all() ЗАПРЕЩЁН в продакшне — только в тестах
+- Все изменения схемы: alembic revision --autogenerate + alembic upgrade head
+
+---
+
+## АРХИТЕКТУРА (строго соблюдать)
+
+### Структура файлов
+```
+ReputatorMP_bot/
+├── bot.py                        # точка входа (webhook/polling через LOCAL_DEV)
+├── config.py                     # настройки через pydantic-settings
+├── prompts.py                    # ВСЕ промпты для AI — единственный файл с промптами
+├── messages.py                   # ВСЕ тексты сообщений пользователю — единственный файл
+│
+├── transport/                    # транспортный слой — изолирован от бизнес-логики
+│   ├── __init__.py
+│   ├── telegram/                 # текущий транспорт
+│   │   ├── __init__.py
+│   │   ├── bot.py                # инициализация бота, webhook/polling + secret_token
+│   │   ├── handlers/
+│   │   │   ├── __init__.py
+│   │   │   ├── start.py
+│   │   │   ├── card_wizard.py    # FSM: выбор платформы → фото → название → характеристики
+│   │   │   ├── reviews.py
+│   │   │   ├── subscription.py
+│   │   │   └── admin.py
+│   │   ├── keyboards/
+│   │   │   ├── __init__.py
+│   │   │   ├── main_menu.py
+│   │   │   ├── card_wizard.py
+│   │   │   ├── subscription.py
+│   │   │   └── admin.py
+│   │   └── middlewares/
+│   │       ├── __init__.py
+│   │       ├── auth.py           # проверка подписки (OWNER_ID проверяется первым)
+│   │       ├── throttling.py     # антиспам + rate limit на медиа (3 фото / 60 сек)
+│   │       └── logging.py
+│   └── web/                      # будущий транспорт (сайт / VK Mini Apps / WhatsApp)
+│       ├── __init__.py
+│       ├── app.py                # FastAPI + CORS + health-check — готов к расширению
+│       └── routers/
+│           ├── __init__.py
+│           └── health.py         # GET /health — обязателен для Docker/k8s
+│
+├── database/
+│   ├── __init__.py
+│   ├── engine.py                 # подключение PostgreSQL
+│   ├── models.py                 # SQLAlchemy модели
+│   ├── crud.py                   # все операции с БД
+│   └── alembic/                  # миграции — ОБЯЗАТЕЛЬНО
+│       ├── env.py
+│       ├── versions/
+│       └── alembic.ini
+│
+├── services/                     # бизнес-логика — НЕ знает о Telegram/Web
+│   ├── __init__.py
+│   ├── yandex_gpt.py             # YandexGPT 5 — анализ, тексты, HTML, описание
+│   ├── yandex_storage.py         # Yandex Object Storage
+│   ├── google_genai_service.py   # Google AI Studio (Gemini): генерация изображений
+│   ├── card_builder.py           # сборка карточки — главный оркестратор → CardResult
+│   ├── playwright_service.py     # HTML → PNG через Playwright (всегда 900×1200px)
+│   ├── stopwords_checker.py      # проверка стоп-слов WB/Ozon/ЯМ (правила платформ)
+│   ├── input_sanitizer.py        # санитизация пользовательского ввода (prompt injection)
+│   ├── media_validator.py        # валидация файлов (MIME по magic bytes, размер, формат)
+│   ├── payment_service.py
+│   └── queue_service.py          # Redis воркеры
+│
+├── stopwords/
+│   ├── wb_stopwords.txt          # маркетинговые стоп-слова WB (правила платформы)
+│   └── ozon_stopwords.txt        # стоп-слова Ozon (правила платформы)
+│   # ПРИМЕЧАНИЕ: foreign_words.txt удалён.
+│   # ФЗ-168 (01.03.2026) касается ТОЛЬКО офлайн-вывесок.
+│   # Карточки маркетплейсов законом не затрагиваются.
+│   # Бренды и модели на латинице (Nike, Samsung, Apple) разрешены.
+│
+├── templates/                    # сохранённые HTML шаблоны
+│   ├── wb/
+│   ├── ozon/
+│   └── ym/
+│
+├── temp/                         # временные файлы — удалять после обработки
+├── logs/
+├── tests/
+├── docker-compose.yml
+├── Dockerfile
+├── .env
+├── .env.example                  # полный шаблон всех переменных — см. раздел ниже
+└── requirements.txt
+```
+
+### Принцип транспортной изоляции (КРИТИЧНО для миграции на сайт)
+```python
+# services/ вызываются одинаково из ЛЮБОГО транспорта:
+# Telegram: handler  → card_builder.generate(user_uuid, platform, data)
+# Web:      router   → card_builder.generate(user_uuid, platform, data)
+# VK:       handler  → card_builder.generate(user_uuid, platform, data)
+
+# Сигнатура сервисов НЕ МЕНЯЕТСЯ при смене транспорта НИКОГДА
+# При переходе на сайт — меняется только transport/, services/ не трогать
+```
+
+---
+
+## БЕЗОПАСНОСТЬ (КРИТИЧНО — читать перед любым кодом)
+
+### 1. Webhook secret_token — обязателен в production
+```python
+# transport/telegram/bot.py
+await bot.set_webhook(
+    url=settings.WEBHOOK_URL,
+    secret_token=settings.WEBHOOK_SECRET_TOKEN,  # из .env
+    allowed_updates=["message", "callback_query"],
+)
+
+# SimpleRequestHandler aiogram 3.x проверяет токен автоматически:
+SimpleRequestHandler(
+    dispatcher=dp,
+    bot=bot,
+    secret_token=settings.WEBHOOK_SECRET_TOKEN,
+).register(app, path="/webhook")
+# Без secret_token любой может бомбить webhook поддельными апдейтами
+```
+
+### 2. Prompt injection — санитизация пользовательского ввода
+```python
+# services/input_sanitizer.py
+import re
+
+INJECTION_PATTERNS = [
+    r"игнорируй.*инструкц",
+    r"forget.*instructions",
+    r"system.*prompt",
+    r"ты теперь",
+    r"act as",
+    r"jailbreak",
+    r"pretend you",
+    r"<\s*script",       # HTML injection
+    r"\/\*.*\*\/",       # SQL comment injection
+]
+
+def sanitize_user_input(text: str, max_length: int = 2000) -> str:
+    """Очищаем пользовательский ввод перед передачей в YandexGPT.
+    Вызывать ДО любого обращения к AI API.
+    """
+    for pattern in INJECTION_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE | re.DOTALL):
+            raise ValueError("Подозрительный ввод отклонён")
+    return text[:max_length].strip()
+# ОБЯЗАТЕЛЬНО вызывать для полей: название, характеристики
+# ЗАПРЕЩЕНО передавать сырой пользовательский текст в YandexGPT
+```
+
+### 3. Валидация файлов (media_validator.py)
+Все загружаемые пользователем файлы ОБЯЗАТЕЛЬНО проходят валидацию ДО любой обработки:
+
+```python
+# Разрешённые MIME-типы (проверять по содержимому файла, НЕ по расширению):
+ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 МБ
+
+# Порядок проверок:
+# 1. Размер файла ≤ 20 МБ
+# 2. MIME-тип по magic bytes (python-magic), не по расширению
+# 3. Проверка что файл открывается как изображение (PIL.Image.open)
+# 4. Минимальное разрешение 100×100px (защита от мусора)
+```
+
+- ЗАПРЕЩЕНО передавать пользовательские файлы в Replicate без валидации
+- ЗАПРЕЩЕНО доверять расширению файла (.jpg может быть исполняемым файлом)
+- При провале валидации — сообщение пользователю без технических деталей
+
+### 4. Path traversal — защита временных файлов
+```python
+# ЗАПРЕЩЕНО использовать пользовательские данные в именах файлов:
+# ПЛОХО:
+file_path = settings.TEMP_DIR / user_filename         # уязвимость ../../etc/passwd
+
+# ПРАВИЛЬНО — только UUID:
+from uuid import uuid4
+file_path = settings.TEMP_DIR / f"{uuid4()}.png"      # безопасно
+```
+
+### 5. Rate limit на загрузку медиа (throttling.py)
+```python
+# Отдельный лимит для медиафайлов — до throttling общего:
+PHOTO_RATE_LIMIT = 3   # фото
+PHOTO_RATE_WINDOW = 60 # за 60 секунд на пользователя
+# Ключ: f"photo_rl:{message.from_user.id}"
+# При превышении: MSG_ERROR_RATE_LIMIT из messages.py
+```
+
+### 6. CORS для web-транспорта (transport/web/app.py)
+```python
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.ALLOWED_ORIGINS,  # из .env, НЕ "*" в продакшне
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+```
+
+### 7. Playwright в Docker — обязательные флаги
+```python
+# services/playwright_service.py
+browser = await playwright.chromium.launch(
+    args=[
+        "--no-sandbox",              # обязательно в Docker
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",   # предотвращает OOM в контейнере
+    ]
+)
+# Без --no-sandbox Playwright падает при старте внутри Docker
+```
+
+---
+
+## ЕДИНЫЙ СТАНДАРТ ИЗОБРАЖЕНИЙ (все платформы)
+
+**Все изображения: 900×1200px (3:4), JPG 95% / PNG, sRGB IEC 61966-2.1, макс. 10 МБ**
+
+Это де-факто стандарт рынка РФ. Все три платформы принимают этот формат:
+- WB — нативный формат
+- Ozon — принимает 3:4, в листинге обрезает превью до квадрата. Поэтому:
+  **для Ozon весь смысловой контент держать в центральной зоне 900×900px (безопасная область)**
+  верхние и нижние 150px — визуальные поля без важного текста и ключевых элементов
+- ЯМ — в выдаче отображает 3:4 (стандарт с 2025), нативно подходит
+
+Playwright всегда рендерит 900×1200px — никаких условий по платформе для размера.
+
+### Дополнительные правила изображений
+- Товар занимает 70–80% кадра
+- Без текста на главном (студийном) фото
+- Без логотипов и водяных знаков чужих брендов
+- Без рекламных надписей («Скидка», «Акция» и аналоги — пессимизация WB с 01.10.2025)
+- Без цен, ссылок, телефонов, QR-кодов, ссылок на соцсети на всех фото
+- Фото должно точно соответствовать товару: цвет, модель, комплектация
+- Временные файлы в /temp/ — формировать только через uuid4(), удалять сразу после загрузки
+- Готовые файлы → Yandex Object Storage → автоудаление через 24 часа
+- Локально не хранить дольше 1 часа
+- Отправлять пользователю как document (не photo) — без сжатия Telegram
+
+### Pillow — правильный паттерн студийного фото
+```python
+from PIL import Image
+
+def build_studio_photo(product_png_path: str, output_path: str) -> None:
+    """Накладываем товар на белый холст с сохранением прозрачности."""
+    canvas = Image.new("RGB", (900, 1200), (255, 255, 255))
+    product = Image.open(product_png_path).convert("RGBA")
+    # Товар занимает 80% кадра, центрирован с отступами 10%
+    target_w, target_h = 720, 960
+    product.thumbnail((target_w, target_h), Image.LANCZOS)
+    x = (900 - product.width) // 2
+    y = (1200 - product.height) // 2
+    # ОБЯЗАТЕЛЬНО передавать mask= — иначе белые края товара сольются с фоном
+    canvas.paste(product, (x, y), mask=product.split()[3])
+    canvas.save(output_path, "JPEG", quality=95)
+```
+
+### Playwright и шрифты — правила для Docker
+- Подключать Google Fonts через @import в <style> с явным fallback
+- ОБЯЗАТЕЛЬНЫЙ fallback в CSS: font-family: 'Inter', 'Roboto', -apple-system, Arial, sans-serif
+- В docker-compose.yml: контейнер Playwright должен иметь доступ к fonts.googleapis.com
+- Если сеть закрыта — бандлить Inter/Roboto как base64 в отдельный CSS-файл fonts.css
+- Никогда не рендерить без fallback — иначе пустые прямоугольники вместо текста
+
+---
+
+## ПАЙПЛАЙН ГЕНЕРАЦИИ КАРТОЧКИ (строго соблюдать порядок)
+
+1. Пользователь выбирает платформу: WB / Ozon / Яндекс Маркет
+2. Пользователь отправляет фото + название + характеристики
+3. **throttling.py** — rate limit: не более 3 фото за 60 секунд
+4. **media_validator.py** — валидация файла (MIME по magic bytes, размер, формат) ДО очереди
+5. **input_sanitizer.py** — санитизация текстовых полей (название, характеристики)
+6. Redis — встаём в очередь, показываем место в очереди
+7. Бот отправляет прогресс-сообщения на каждом шаге (см. ниже)
+8. Апскейл (bria/increase-resolution) — ТОЛЬКО если фото < 1500px по меньшей стороне
+9. bria/remove-background — удаление фона → товар на прозрачном PNG
+10. YandexGPT 5 → JSON (тексты, буллеты, стиль, цвет, промпты для Kontext, описание)
+    - JSON содержит отдельные поля под каждую платформу
+    - Валидация JSON обязательна, при ошибке — retry до 3 раз
+11. stopwords_checker.py — async проверка всех текстовых полей JSON ДО параллельных веток
+    - При нарушении: автозамена через YandexGPT или предупреждение пользователю
+12. Параллельно две ветки через Redis воркеры:
+    ├── flux-kontext-pro (lifestyle_prompt из JSON + input_image=товар PNG) → 900×1200 PNG
+    └── товар PNG + белый холст #FFFFFF → студийное фото 900×1200 (Pillow с mask=, $0)
+    # Инфографика — отдельный шаг (14–15), через YandexGPT HTML + Playwright, без Replicate
+13. Все PNG → Yandex Object Storage → получаем публичные URL
+14. YandexGPT 5 → получает JSON + URL всех фото из Object Storage → генерирует HTML 900×1200px
+    - для Ozon: в промпте явно указывать безопасную зону 900×900px (центр)
+15. Playwright → HTML → PNG 900×1200px (инфографика)
+16. card_builder.py собирает CardResult и .txt файл
+17. Бот отправляет результат в формате Вариант В (4 сообщения — см. раздел ниже)
+18. Пользователь доволен? → сохраняем HTML как шаблон в templates/{platform}/
+
+### Прогресс-сообщения (шаг 7, обновлять через edit_message_text):
+```
+🔍 Анализирую товар...
+🗑 Убираю фон с фото...
+🎨 Генерирую lifestyle-сцену...
+📐 Верстаю инфографику...
+✅ Проверяю текст на стоп-слова...
+📦 Собираю карточку...
+```
+
+---
+
+## ПРАВИЛА ПАЙПЛАЙНА
+
+- Шаг 1 (выбор платформы) обязателен — тексты и промпты адаптируются под WB / Ozon / ЯМ
+- Размер изображений фиксирован: 900×1200px для всего пайплайна без исключений
+- YandexGPT первый раз (шаг 10) — генерирует JSON ДО параллельных веток
+- YandexGPT второй раз (шаг 14) — генерирует HTML ПОСЛЕ Object Storage с актуальными URL
+- media_validator (шаг 4) — ДО очереди, синхронно, отклоняет мусорные файлы немедленно
+- input_sanitizer (шаг 5) — ДО очереди, синхронно, блокирует prompt injection
+- stopwords_checker (шаг 11) — async через run_in_executor, до параллельных веток
+- Студийное фото — товар PNG + белый холст #FFFFFF через Pillow Image.paste с mask=
+- flux-kontext НЕ используется для студийного фото
+- Товар НИКОГДА не пропускается через генеративные модели кроме:
+  bria/remove-background, bria/increase-resolution, flux-kontext-pro/max
+- Белый студийный фон — всегда #FFFFFF, никогда не генерировать нейросетью
+- Фото отправлять в Telegram как document (не photo) — без сжатия
+- Все URL в HTML берутся исключительно из Yandex Object Storage (не локальные пути)
+- Object Storage загрузка ОБЯЗАТЕЛЬНА до запуска YandexGPT HTML-генерации и Playwright
+- .txt файл — формировать в памяти как BytesIO, НЕ писать на диск
+
+### Таймауты задач
+```
+TASK_TIMEOUT = 180          # секунд (запас 80с над реальными ~100с)
+REPLICATE_POLL_INTERVAL = 2 # секунды между проверками статуса Replicate
+YANDEXGPT_TIMEOUT = 30      # секунды на один запрос к YandexGPT
+PLAYWRIGHT_TIMEOUT = 15     # секунды на рендер HTML → PNG
+```
+
+### Примерное время пайплайна:
+```
+bria/increase-resolution (опц.): ~10 сек
+bria/remove-background:          ~15 сек
+YandexGPT JSON:                  ~8 сек
+stopwords проверка:              ~0.5 сек
+flux-kontext-pro × 1 (парал.):  ~15 сек
+Pillow студийное (парал.):       <1 сек
+Object Storage upload:           ~5 сек
+YandexGPT HTML:                  ~10 сек
+Playwright render:               ~5 сек
+Итого (с параллельными ветками): ~60–75 сек
+```
+
+---
+
+## ФОРМАТ ВЫДАЧИ РЕЗУЛЬТАТА (Вариант В)
+
+Результат доставляется строго 4 сообщениями подряд:
+
+### Сообщение 1 — медиагруппа (3 PNG)
+```python
+# send_media_group с InputMediaDocument — НЕ InputMediaPhoto (Telegram не сжимает)
+# 3 файла: студийное, lifestyle, инфографика
+# Caption к медиагруппе НЕ добавлять — отдельным сообщением
+```
+
+### Сообщение 2 — SEO-название (plain text)
+```
+Шаблон MSG_CARD_TITLE из messages.py:
+"📝 Название для {platform}:\n{title}\n\n({chars}/{limit} символов · {stopword_status})"
+
+Примеры:
+  "📝 Название для Wildberries:\nКроссовки беговые мужские Nike Air Max 270\n\n(38/60 символов · стоп-слова не найдены)"
+  "📝 Название для Ozon:\n...\n\n(142/255 символов · ⚠️ проверьте поле title_ozon)"
+
+Счётчик символов: len(title) — с пробелами, как считает интерфейс WB/Ozon/ЯМ
+```
+
+### Сообщение 3 — .txt файл + preview в caption
+```python
+# Файл формируется в BytesIO — НЕ писать на диск
+# Имя файла: "{platform_lower}_{title_slug}_{uuid8}.txt"
+# title_slug = '_'.join(title.lower().split()[:3])
+# Кодировка: UTF-8-BOM (Excel и Блокнот открывают корректно)
+# send_document(document=BufferedInputFile(bytes_io.getvalue(), filename=...))
+
+# Caption к файлу = первые 500 символов описания + "\n\n▸ полный текст — в файле выше"
+```
+
+### Структура .txt файла (секции строго в этом порядке):
+```
+============================================
+ КАРТОЧКА ТОВАРА · {PLATFORM}
+ Сгенерировано: {DD.MM.YYYY HH:MM}
+ UUID задачи: {uuid8}
+============================================
+
+--- НАЗВАНИЕ ({len}/{limit} символов) ---
+{title}
+
+--- ОПИСАНИЕ ({len}/{limit} символов) ---
+{description}
+
+--- БУЛЛЕТЫ (6 штук) ---
+• {bullet_1}
+• {bullet_2}
+• {bullet_3}
+• {bullet_4}
+• {bullet_5}
+• {bullet_6}
+
+--- SEO-КЛЮЧИ (15 штук) ---
+{keyword_1}, {keyword_2}, ..., {keyword_15}
+
+--- СТОП-СЛОВА ---
+{Нарушений не найдено | ⚠️ Найдено: слово1, слово2}
+
+--- ИСПОЛЬЗОВАНИЕ ---
+Скопируйте каждый раздел в соответствующее поле кабинета продавца.
+Перед публикацией проверьте текст — вы знаете свой товар лучше любого ИИ.
+============================================
+```
+
+### Сообщение 4 — дисклеймер + InlineKeyboard
+```python
+# Текст: MSG_DISCLAIMER из messages.py (константа, не хардкодить)
+# "⚠️ Перед публикацией проверьте текст — вы знаете свой товар лучше любого ИИ."
+
+# InlineKeyboard (3 кнопки):
+# [✅ Всё отлично]  → сохранить шаблон, завершить сессию
+# [🔄 Переделать]  → FSM: выбор что именно (фото / текст / всё)
+# [📦 Другая платформа] → раскрыть: [Ozon] [Яндекс Маркет]
+```
+
+### CardResult — Pydantic модель (services/card_builder.py)
+```python
+from pydantic import BaseModel
+from datetime import datetime
+from io import BytesIO
+
+class CardResult(BaseModel):
+    """Результат генерации карточки — передаётся из services/ в transport/."""
+    platform: str
+    title: str
+    title_char_count: int
+    title_limit: int                    # 60 для WB, 255 для Ozon, 60 для ЯМ
+    description: str
+    description_char_count: int
+    description_limit: int
+    seo_keywords: list[str]             # ровно 15 штук
+    bullets: list[str]                  # ровно 6 штук
+    stopword_violations: list[str]      # пустой список = чисто
+    studio_url: str                     # публичный URL из Object Storage
+    lifestyle_url: str
+    infographic_url: str
+    txt_file: BytesIO                   # готов к send_document, не писать на диск
+    txt_filename: str
+    generated_at: datetime
+    task_uuid: str
+
+    class Config:
+        arbitrary_types_allowed = True  # для BytesIO
+```
+
+---
+
+## ПРАВИЛА ЗАПУСКА БОТА
+
+### Production vs Development
+```python
+# bot.py — выбор режима запуска:
+if settings.LOCAL_DEV:
+    # Polling — только для локальной разработки
+    asyncio.run(dp.start_polling(bot))
+else:
+    # Webhook — ОБЯЗАТЕЛЕН в production
+    await bot.set_webhook(
+        url=settings.WEBHOOK_URL,
+        secret_token=settings.WEBHOOK_SECRET_TOKEN,
+        allowed_updates=["message", "callback_query"],
+    )
+    app = web.Application()
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=settings.WEBHOOK_SECRET_TOKEN,
+    ).register(app, path="/webhook")
+    web.run_app(app, host="0.0.0.0", port=8080)
+```
+
+### Health-check (transport/web/routers/health.py)
+```python
+# Обязателен для Docker healthcheck, k8s, балансировщиков
+@router.get("/health")
+async def health_check():
+    return {
+        "status": "ok",
+        "db": await db_ping(),
+        "redis": await redis_ping(),
+    }
+```
+
+---
+
+## ПРАВИЛА YandexGPT 5
+
+### URI формат (ОБЯЗАТЕЛЬНО параметризовать)
+```python
+# config.py:
+YANDEX_FOLDER_ID: str        # из .env
+YANDEX_GPT_MODEL: str        # из .env, например "yandexgpt"
+YANDEX_GPT_VERSION: str      # из .env, например "latest" или "rc"
+
+# yandex_gpt.py:
+model_uri = f"gpt://{settings.YANDEX_FOLDER_ID}/{settings.YANDEX_GPT_MODEL}/{settings.YANDEX_GPT_VERSION}"
+# Переключение версии без деплоя — просто меняем .env
+```
+
+### Запрос анализа товара — возвращает JSON:
+```json
+{
+  "platform": "wb|ozon|ym",
+  "orientation": "horizontal|vertical|square",
+  "style": "dark|light",
+  "accent_color": "RRGGBB — подбирается под категорию товара",
+  "dominant_color": "RRGGBB — основной цвет товара на фото",
+  "category": "electronics|food|beauty|sport|other",
+  "layout": "left|center|right",
+
+  "title_wb": "строго до 60 символов (оптимально до 40). Бренды и модели на латинице допустимы.",
+  "title_ozon": "до 255 символов: Тип + Бренд + Модель + Характеристики, с заглавной, без капса",
+  "title_ym": "без рекламных фраз, без цен и способов оплаты",
+
+  "subtitle": "подзаголовок для инфографики",
+  "badge": "Выбор экспертов|ХИТ ПРОДАЖ|НОВИНКА — только кириллица (правило дизайна инфографики)",
+
+  "features": [
+    {"icon": "⚡", "title": "Заголовок", "text": "Описание характеристики"}
+  ],
+
+  "description_wb": "до 2000 символов (до 5000 для Фарма/Здоровье), 15 SEO-ключей, 6 буллетов",
+  "description_ozon": "до 6000 символов, без транслита кроме брендов/аббревиатур типа ГОСТ, без капса",
+  "description_ym": "до 6000 символов, без цен, способов оплаты, регионов доставки, рекламных фраз",
+
+  "bullets": ["буллет 1", "буллет 2", "буллет 3", "буллет 4", "буллет 5", "буллет 6"],
+  "seo_keywords": ["ключ 1", "ключ 2", "...", "ключ 15"],
+
+  "lifestyle_prompt": "Промпт для flux-kontext-pro. Начинается с глагола действия. На английском. Пример: 'Place this product on a dark gaming desk with RGB keyboard in the background, keep the product original shape and colors exactly, professional product photography, cinematic lighting'",
+  "infographic_style": "CSS-хинт для YandexGPT при генерации HTML инфографики. Описывает стиль фона. Примеры: 'dark gradient tech', 'light minimal pastel', 'warm earthy tones', 'brand accent gradient'. НЕ промпт для Replicate."
+}
+```
+
+**ВАЖНО по полям:**
+- `badge` — только кириллица. Это правило дизайна инфографики, НЕ требование закона.
+  Запрещено: "PRO", "TOP", "NEW" — выглядит непрофессионально на кириллическом контенте.
+  Разрешено в title_*: латиница для брендов (Nike, Samsung), моделей, аббревиатур.
+- Поле `studio_prompt` ОТСУТСТВУЕТ — белый фон всегда #FFFFFF, генерация не нужна
+- lifestyle_prompt — инструкция для flux-kontext (начинается с глагола действия, на английском)
+- infographic_style — CSS-хинт для YandexGPT HTML-генератора (НЕ промпт Replicate)
+- Валидация JSON обязательна перед следующим шагом
+- При невалидном JSON — повторный запрос, максимум 3 попытки
+- После получения JSON все текстовые поля проходят через stopwords_checker
+
+### Промпты для flux-kontext по категориям (lifestyle_prompt):
+```
+electronics → "Place this product on a dark gaming desk with RGB keyboard and monitor in the
+               background. Keep the product original shape and colors exactly. Professional
+               product photography, cinematic lighting, 4K quality."
+food        → "Place this product on a marble kitchen counter with natural morning light.
+               Keep the product original appearance. Premium food photography, clean background."
+beauty      → "Place this product on a luxury bathroom shelf with soft morning light.
+               Keep the product original shape and label visible. High-end cosmetics photography."
+sport       → "Place this product in an outdoor urban scene with dynamic lighting.
+               Keep the product original colors and shape. Sports product photography."
+other       → "Place this product on a clean minimalist surface with soft studio lighting.
+               Keep the product original appearance. Professional product photography."
+```
+
+### Запрос генерации HTML (шаг 14):
+- Передавать: JSON + URL товара без фона из Object Storage + выбранная платформа
+- Размер строго 900×1200px для всех платформ
+- Для Ozon: явно указывать в промпте — весь смысловой контент внутри зоны 900×900px (центр),
+  верхние и нижние 150px — безопасные поля без важных элементов
+- object-fit: contain для товара обязательно
+- Фон через `<img>` с `position: absolute; z-index: 0`
+- Товар через `<img id="product_img">` с `position: absolute; z-index: 1`
+- Все шрифты через Google Fonts с ОБЯЗАТЕЛЬНЫМ CSS fallback:
+  `font-family: 'Inter', 'Roboto', -apple-system, Arial, sans-serif`
+- Без рекламных надписей (пессимизация WB с 01.10.2025)
+- badge только кириллица (правило дизайна)
+- id у всех элементов: title, subtitle, badge, product_img,
+  f1_icon, f1_title, f1_text, f2_icon, f2_title, f2_text,
+  f3_icon, f3_title, f3_text, f4_icon, f4_title, f4_text
+- Акцентный цвет из JSON для заголовков и иконок
+- Возвращать ТОЛЬКО чистый HTML без markdown и пояснений
+
+---
+
+## ПРАВИЛА stopwords_checker.py
+
+### ВАЖНО: async через run_in_executor
+Проверка стоп-слов — CPU-bound операция (поиск по файлам). Синхронный код в async event loop
+заблокирует всех пользователей одновременно. Обязательный паттерн:
+
+```python
+import asyncio
+from functools import partial
+
+async def check_all_fields(fields: dict[str, str], platform: str) -> CheckResult:
+    """Запускаем CPU-bound проверку в executor, не блокируем event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None, partial(_sync_check_all_fields, fields, platform)
+    )
+
+def _sync_check_all_fields(fields: dict[str, str], platform: str) -> CheckResult:
+    """Синхронная проверка — вызывается ТОЛЬКО через run_in_executor."""
+    ...
+```
+
+### Источники стоп-слов (файлы в /stopwords/):
+- `wb_stopwords.txt` — маркетинговые слова WB (правила платформы, с 01.10.2025):
+  «Распродажа», «Скидка», «Шок-цена», «Ликвидация», «Акция», «Выгода»,
+  «Лучшая цена», «Дёшево», «sale», «хит», «топ», «лучший», «самый» и аналоги
+- `ozon_stopwords.txt` — запреты Ozon (правила платформы):
+  «реплика», «по мотивам», «оригинал» (для копий), рекламные фразы;
+  запрещённые символы в названии: ®, ©, [ ], =, \, «», ™
+
+ПРИМЕЧАНИЕ: файл foreign_words.txt удалён.
+ФЗ-168 (01.03.2026) регулирует ТОЛЬКО офлайн-вывески и таблички в публичных местах.
+Карточки товаров на WB/Ozon/ЯМ — цифровой контент, закон к ним НЕ применяется.
+Бренды (Nike, Samsung, Apple), модели и аббревиатуры на латинице в карточках разрешены.
+
+### Логика проверки:
+- Проверять все поля: title_{platform}, description_{platform}, badge, все поля features
+- При обнаружении нарушения — автозамена через YandexGPT на нейтральный аналог
+- Если автозамена невозможна — предупреждение: ⚠️ «Слово X может нарушать правила платформы»
+- Для ЯМ дополнительно: проверять отсутствие цен, способов оплаты, регионов доставки
+
+---
+
+## ТРЕБОВАНИЯ К ТЕКСТАМ ПО ПЛАТФОРМАМ
+
+### Wildberries (март 2026)
+- Заголовок: строго до 60 символов (оптимально до 40), считать с пробелами (len(title))
+- Описание: до 2000 символов (до 5000 для категорий «Фарма» и «Здоровье»)
+- Ключевые слова: 15 штук, вписаны естественно в текст
+- Bullet points: 6 пунктов преимуществ
+- Структура: крючок → боль → решение → преимущества → призыв
+- Запрет: «Распродажа», «Скидка», «Шок-цена», «Ликвидация» и аналоги (с 01.10.2025)
+- Запрет: дублирование наименования в поле «Состав»
+- Запрет: упоминание чужих брендов в описании
+- Разрешено: бренд товара на латинице в названии (Nike Air Max, Samsung Galaxy и т.д.)
+
+### Ozon (март 2026)
+- Название: до 255 символов, формула: Тип + Бренд + Модель + Характеристики
+- Начинается с заглавной буквы, без капса, без транслита (кроме брендов/аббревиатур типа ГОСТ)
+- Описание: до 6000 символов
+- Запрет в названии: ®, ©, [ ], =, \, «», ™
+- Запрет: «реплика», «по мотивам», «оригинал» (для копий)
+- Запрет: рекламные фразы в названии и описании
+- Рекомендация: заполнить Rich-контент — расширенное описание с блоками
+
+### Яндекс Маркет (март 2026)
+- Название: без рекламных слов («акция», «распродажа», «лучшая цена»)
+- Описание: до 6000 символов
+- Запрет: цена, способы оплаты, регион доставки в описании и названии
+- Запрет: рекламные фразы в названии и описании
+- Рекомендация: заполнить максимум характеристик — влияет на рейтинг карточки (0–100 баллов)
+
+---
+
+## ПРАВИЛА handlers
+- Handlers ТОЛЬКО принимают данные и вызывают services
+- Никакой бизнес-логики в handlers
+- Никаких прямых вызовов API в handlers
+- Все ответы пользователю через keyboards/
+- Все тексты сообщений пользователю — только из messages.py, не хардкодить строки в handlers
+- card_wizard.py использует FSM с обязательным первым шагом: выбор платформы (WB / Ozon / ЯМ)
+- Handlers живут в transport/telegram/handlers/ — они знают только о Telegram
+
+---
+
+## ПРАВИЛА messages.py
+- Все строки которые видит пользователь — только здесь, в других файлах строки не дублировать
+- Никаких хардкоженных текстов в handlers/
+- При переносе на другую платформу (сайт, VK, WhatsApp) — менять только транспорт, messages.py остаётся
+- Структура: константы верхнего уровня, сгруппированные по модулям:
+  MSG_START_*, MSG_CARD_*, MSG_ERROR_*, MSG_PAYMENT_*, MSG_ADMIN_*
+
+### Обязательные константы для карточки:
+```python
+MSG_CARD_TITLE = "📝 Название для {platform}:\n{title}\n\n({chars}/{limit} символов · {stopword_status})"
+MSG_CARD_PREVIEW = "{preview}\n\n▸ полный текст — в файле выше"
+MSG_DISCLAIMER = "⚠️ Перед публикацией проверьте текст — вы знаете свой товар лучше любого ИИ."
+MSG_ERROR_RATE_LIMIT = "⏳ Слишком много запросов. Подождите минуту и попробуйте снова."
+MSG_ERROR_BALANCE = "⏸ Генерация временно недоступна, уже решаем. Попробуйте через час."
+MSG_ERROR_TIMEOUT = "⚠️ Генерация заняла слишком долго. Попробуйте снова."
+MSG_QUEUE_POSITION = "📋 Вы {position}-й в очереди. Осталось ждать ~{eta} сек."
+```
+
+---
+
+## ПРАВИЛА services
+- Каждый сервис независим
+- Все методы async
+- Обязательный retry (3 попытки, пауза 2с)
+- Логировать все вызовы внешних API
+- Считать стоимость каждого вызова
+- ЗАПРЕЩЕНО импортировать aiogram внутри services/ — никакой зависимости от Telegram
+- Все входные и выходные данные — только Pydantic модели, без Telegram-объектов
+- services/ не знают что существует Telegram, бот, или любой другой мессенджер
+- Никакого глобального состояния — все зависимости через параметры функций
+- Каждый сервис вызывается одинаково из воркера и из HTTP-роутера (готовность к сайту)
+
+---
+
+## ПРАВИЛА database/models.py
+- Пользователь идентифицируется по внутреннему UUID (primary key) — НЕ telegram_user_id
+- telegram_user_id — nullable, просто один из способов входа
+- Таблица auth_providers — для мультиплатформенного входа:
+
+```python
+class AuthProvider(Base):
+    """Провайдеры авторизации — готовность к сайту, VK, Google и т.д."""
+    __tablename__ = "auth_providers"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    provider: Mapped[str]          # "telegram" | "email" | "google" | "vk"
+    provider_user_id: Mapped[str]  # telegram_user_id / email / oauth_id
+    created_at: Mapped[datetime]
+```
+
+- Каждая готовая карточка сохраняется с UUID пользователя, платформой, всеми URL и текстами
+- История карточек доступна по user UUID без привязки к Telegram
+- Готовность к сайту: вся БД работает без Telegram с первого дня
+- Сохранять выбранную платформу в сессии пользователя
+- Все изменения схемы — ТОЛЬКО через Alembic миграции
+
+---
+
+## ПРАВИЛА Redis
+
+```python
+# Подключение (НЕ aioredis — только redis[asyncio]):
+from redis.asyncio import Redis
+from aiogram.fsm.storage.redis import RedisStorage
+
+# Инициализация:
+redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
+storage = RedisStorage(redis=redis_client)
+```
+
+- Очередь задач генерации карточек
+- Кэш результатов на 24 часа
+- FSM состояния пользователей (включая выбранную платформу)
+- Rate limit ключи для медиа: f"photo_rl:{user_id}" с TTL 60 сек
+- TTL для ВСЕХ ключей обязателен — никаких ключей без TTL
+- Один воркер на пользователя — параллельные пользователи не блокируют друг друга
+- Пользователь видит своё место в очереди если занято
+- Таймаут задачи — 180 секунд, после — MSG_ERROR_TIMEOUT пользователю
+
+---
+
+## ПРАВИЛА database
+- Все запросы через SQLAlchemy 2.0 async
+- Никаких raw SQL запросов
+- Все операции в crud.py
+- Транзакции для критических операций
+- Сохранять выбранную платформу в сессии пользователя
+- create_all() ЗАПРЕЩЁН в продакшне — только alembic upgrade head
+
+---
+
+## ОБРАБОТКА НЕХВАТКИ БАЛАНСА
+
+### Replicate
+- При ошибке 402 (insufficient balance) — остановить приём новых задач
+- Пользователю: MSG_ERROR_BALANCE из messages.py
+- Владельцу (OWNER_ID): мгновенное уведомление в Telegram с суммой и ссылкой на пополнение
+- Задачу не удалять из очереди — держать 24 часа, выполнить когда баланс пополнится
+
+### YandexGPT
+- То же самое — ошибка баланса → уведомление владельцу + MSG_ERROR_BALANCE пользователю
+- Задачу держать в очереди 24 часа
+
+### Общее правило
+- Никогда не показывать пользователю технические ошибки API
+- Все внешние ошибки логировать через structlog
+- Владельцу слать уведомление при любой ошибке внешнего API
+
+---
+
+## СТИЛЬ КОДА
+
+### Обязательно
+- Type hints для КАЖДОЙ функции и переменной
+- Docstring для каждого класса и публичного метода
+- Все комментарии на русском языке
+- Pydantic модели для всех входных/выходных данных
+- Логирование через structlog
+
+### Запрещено
+- Синхронные операции в async функциях
+- Хардкод любых значений (всё через config.py)
+- print() — только logger
+- Голые except без указания типа исключения
+- Токены и ключи в коде
+- Pillow для инфографики (только Playwright)
+- rembg (только bria/remove-background через Replicate)
+- recraft-ai/recraft-v3 для апскейла (это генератор; используй bria/increase-resolution)
+- flux-2-pro — модель не существует; используй black-forest-labs/flux-kontext-pro
+- flux-1.1-pro-ultra для lifestyle (заменён на flux-kontext-pro)
+- aioredis (используй redis[asyncio])
+- asyncio.Queue вместо Redis
+- create_all() в продакшне (только alembic)
+- Запись файлов в /temp/ с именами из пользовательского ввода (только uuid4())
+- Передача сырого пользовательского текста в YandexGPT без input_sanitizer
+- Латиница в badge инфографики (правило дизайна)
+
+---
+
+## ТАРИФЫ (константы в config.py)
+
+Что считается карточкой:
+1 генерация = 1 карточка (студийное + lifestyle + инфографика + описание — всё вместе)
+
+```
+FREE:   1 карточка, 5 отзывов, только текст
+BASIC:  2000₽/мес, 20 карточек, все платформы, flux-kontext-pro
+PRO:    4500₽/мес, 45 карточек, приоритет, все платформы, flux-kontext-max
+SINGLE: 150₽, 1 карточка разово
+```
+
+### Себестоимость Replicate (ориентир):
+```
+BASIC на карточку: ~$0.06 (~5₽) — bria×2 + flux-kontext-pro×1
+PRO на карточку:   ~$0.10 (~9₽) — bria×2 + flux-kontext-max×1
+(апскейл опционально +$0.01)
+```
+
+---
+
+## АДМИН-ДОСТУП
+- OWNER_ID — Telegram user_id владельца в .env
+- Владелец имеет безлимитный доступ, карточки не списываются
+- Проверка в middleware/auth.py до любой проверки подписки
+- OWNER_ID никогда не хардкодить — только через .env
+
+---
+
+## ПРАВИЛА prompts.py (ВСЕ промпты только здесь)
+
+### Структура файла
+Все промпты — константы верхнего уровня. Никаких промптов в других файлах.
+
+### PROMPT_ANALYZE_PRODUCT
+Системный промпт для анализа фото товара.
+Обязательно включает:
+- Инструкцию вернуть ТОЛЬКО валидный JSON без пояснений и markdown-блоков
+- Описание каждого поля JSON (см. раздел ПРАВИЛА YandexGPT 5)
+- Отдельные поля title_wb / title_ozon / title_ym
+- Отдельные поля description_wb / description_ozon / description_ym
+- Поля bullets (6 штук) и seo_keywords (15 штук)
+- Требование accent_color подбирать под категорию товара
+- lifestyle_prompt и infographic_style — поля для flux-kontext-pro и CSS-хинта соответственно:
+  lifestyle_prompt начинается с глагола действия, на английском
+  infographic_style — краткое описание стиля CSS-фона для YandexGPT HTML (на русском)
+- Поле studio_prompt ОТСУТСТВУЕТ — белый фон всегда #FFFFFF
+- badge — ТОЛЬКО кириллица (правило дизайна): «Выбор экспертов», «ХИТ ПРОДАЖ», «НОВИНКА»
+- Лимиты description_wb: до 2000 символов (до 5000 для Фарма/Здоровье)
+- Запрет во всех платформах: «Скидка», «Акция», «Распродажа», «лучший», «топ» и аналоги
+- Запрет в description_ym: цена, способы оплаты, регион доставки
+- Промпты по категориям (electronics/food/beauty/sport/other) для lifestyle и infographic
+
+### PROMPT_GENERATE_HTML
+Системный промпт для генерации HTML карточки инфографики.
+Обязательно включает:
+- Размер строго 900×1200px для всех платформ
+- Для Ozon: весь смысловой контент только внутри зоны 900×900px (центр канвы),
+  верхние и нижние 150px — визуальные поля без важных элементов
+- Все шрифты через Google Fonts (подключать в <head>)
+- ОБЯЗАТЕЛЬНЫЙ CSS fallback: font-family: 'Inter', 'Roboto', -apple-system, Arial, sans-serif
+- Товар через <img id="product_img"> с object-fit: contain
+- Фон через <img> с position: absolute, z-index: 0
+- Товар поверх фона через position: absolute, z-index: 1
+- id у всех элементов: title, subtitle, badge, product_img,
+  f1_icon, f1_title, f1_text, f2_icon, f2_title, f2_text,
+  f3_icon, f3_title, f3_text, f4_icon, f4_title, f4_text
+- Акцентный цвет из JSON для заголовков и иконок
+- Без рекламных надписей (пессимизация WB с 01.10.2025)
+- badge только кириллица (правило дизайна)
+- Возвращать ТОЛЬКО чистый HTML, без markdown, без пояснений
+
+### PROMPT_DESCRIPTION_WB
+Промпт для продающего описания под Wildberries (март 2026).
+Обязательно включает:
+- Заголовок строго до 60 символов (оптимально до 40), считать len() с пробелами
+- Описание до 2000 символов (до 5000 для категорий Фарма/Здоровье)
+- 15 SEO-ключевых слов, вписанных естественно
+- 6 bullet points преимуществ
+- Структура: крючок → боль → решение → преимущества → призыв
+- Запрет: «Распродажа», «Скидка», «Шок-цена», «Ликвидация», «топ», «лучший» и аналоги
+- Запрет: дублирование наименования в поле состав
+- Запрет: упоминание чужих брендов
+- Разрешено: бренд товара на латинице
+
+### PROMPT_DESCRIPTION_OZON
+Промпт для продающего описания под Ozon (март 2026).
+Обязательно включает:
+- Название до 255 символов: Тип + Бренд + Модель + Характеристики
+- Начинается с заглавной буквы, без капса
+- Без транслита кроме брендов и аббревиатур типа ГОСТ
+- Описание до 6000 символов
+- Запрет в названии: ®, ©, [ ], =, \, «», ™
+- Запрет: «реплика», «по мотивам», «оригинал» для копий
+- Запрет: рекламные фразы в названии и описании
+- Максимально заполненные атрибуты
+
+### PROMPT_DESCRIPTION_YM
+Промпт для продающего описания под Яндекс Маркет (март 2026).
+Обязательно включает:
+- Название без рекламных слов («акция», «распродажа», «лучшая цена»)
+- Описание до 6000 символов
+- Запрет: цена, способы оплаты, регион доставки
+- Запрет: рекламные фразы
+- Рекомендация заполнить максимум характеристик (рейтинг карточки 0–100 баллов)
+
+### PROMPT_REVIEW_RESPONSE
+Промпт для ответов на отзывы покупателей.
+Обязательно включает:
+- Тон: вежливый, человечный, без шаблонов
+- На негативный отзыв — признание проблемы + конкретное решение
+- На позитивный отзыв — благодарность + ненавязчивый призыв
+- Длина: 2–4 предложения, не больше
+- Запрет на канцелярит и корпоративные штампы
+
+---
+
+## ШАБЛОН .env.example (полный — не сокращать)
+
+```dotenv
+# ============ Telegram ============
+BOT_TOKEN=your_bot_token_here
+OWNER_ID=123456789
+WEBHOOK_URL=https://yourdomain.com/webhook
+WEBHOOK_SECRET_TOKEN=your_random_secret_here   # openssl rand -hex 32
+
+# ============ App режим ============
+LOCAL_DEV=false        # true только для локальной разработки (polling)
+
+# ============ PostgreSQL ============
+DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/reputatormp
+
+# ============ Redis ============
+REDIS_URL=redis://localhost:6379/0
+
+# ============ YandexGPT ============
+YANDEX_API_KEY=your_yandex_api_key
+YANDEX_FOLDER_ID=your_folder_id
+YANDEX_GPT_MODEL=yandexgpt
+YANDEX_GPT_VERSION=latest
+# URI формируется в коде: gpt://{YANDEX_FOLDER_ID}/{YANDEX_GPT_MODEL}/{YANDEX_GPT_VERSION}
+
+# ============ Yandex Object Storage ============
+YOS_ACCESS_KEY=your_access_key
+YOS_SECRET_KEY=your_secret_key
+YOS_BUCKET_NAME=reputatormp-prod
+YOS_ENDPOINT=https://storage.yandexcloud.net
+# Lifecycle rule temp/ → удалять через 24ч настраивается в консоли YC!
+
+# ============ Replicate ============
+REPLICATE_API_TOKEN=r8_your_token_here
+
+# ============ ЮKassa ============
+YOKASSA_SHOP_ID=your_shop_id
+YOKASSA_SECRET_KEY=live_your_secret_key
+
+# ============ Web / CORS ============
+ALLOWED_ORIGINS=https://yourdomain.com
+# При локальной разработке: ALLOWED_ORIGINS=http://localhost:3000
+
+# ============ Таймауты ============
+TASK_TIMEOUT=180
+REPLICATE_POLL_INTERVAL=2
+YANDEXGPT_TIMEOUT=30
+PLAYWRIGHT_TIMEOUT=15
+```
+## ФОРМАТИРОВАНИЕ ОТВЕТОВ AI
+- Всегда показывай полный код файла
+- Не сокращай код многоточиями
+- Комментируй сложные места
+- Предупреждай о стоимости API вызовов
+- Если файл большой — спроси показать частями

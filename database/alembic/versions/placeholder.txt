@@ -1,0 +1,4 @@
+Placeholder for Alembic migration versions.
+
+Удалите этот файл после создания первой миграции.
+

@@ -1,0 +1,27 @@
+# Среда и зависимости
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Конфигурация и секреты
+.env
+
+# Логи и временные файлы
+logs/
+temp/
+*.log
+
+# Playwright
+.playwright/
+
+# IDE / редактор
+.cursor/
+.vscode/
+.idea/
+
+# Разное
+.DS_Store
+
+# Alembic/versions/ НЕ игнорируем — миграции должны быть в git
+
